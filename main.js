@@ -403,7 +403,37 @@ async function setupAdblocker(ses) {
     write: fs.promises.writeFile,
   });
 
+  isolateScriptlets(blocker);
   blocker.enableBlockingInSession(ses);
+}
+
+// The blocker injects each uBlock Origin "scriptlet" (small scripts that
+// patch page functions, e.g. JSON.parse to strip ad data) as its own
+// top-level script. Several of them declare the same global helper,
+// proxyApplyFn, which swaps Function.prototype.toString for a wrapper that
+// looks itself up *by that global name*. Once a later scriptlet redeclares
+// the global, an earlier wrapper ends up calling itself forever, so every
+// fn.toString() on the page throws "Maximum call stack size exceeded" — and
+// YouTube's own scripts call it. Running each scriptlet inside its own
+// function keeps its helpers private, so the wrappers just chain normally.
+// Still the case in @ghostery/adblocker 2.20.3. This relies on the library
+// reaching the page only through event.sender.insertCSS/executeJavaScript
+// (true in 2.18.2): check that again before upgrading it.
+function isolateScriptlets(blocker) {
+  const injectCosmeticFilters = blocker.onInjectCosmeticFilters;
+  blocker.onInjectCosmeticFilters = (event, url, msg) => {
+    const { sender } = event;
+    const isolatedEvent = {
+      frameId: event.frameId,
+      processId: event.processId,
+      sender: {
+        insertCSS: (css, options) => sender.insertCSS(css, options),
+        executeJavaScript: (code, userGesture) =>
+          sender.executeJavaScript(`(function () {\n${code}\n})();`, userGesture).catch(() => {}),
+      },
+    };
+    return injectCosmeticFilters(isolatedEvent, url, msg);
+  };
 }
 
 // setupClientHintsSpoofing (above) fixes the Sec-CH-UA *headers*, but the
